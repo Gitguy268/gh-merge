@@ -85,7 +85,7 @@ footer { border-top: 1px solid var(--line); padding: 28px 0 40px; color: var(--m
   <main>
     <div class="hero">
       <h1>Merge all your open pull requests with one command.</h1>
-      <p>gh merge is an extension for the GitHub CLI. It lists the open pull requests in a repo, or in every repo you own, shows you the plan, and merges whatever GitHub can merge. Drafts and conflicts are skipped. CI status is ignored.</p>
+      <p>gh merge is an extension for the GitHub CLI. It lists the open pull requests in a repo, or in every repo you own, shows you the plan, and merges whatever GitHub can merge. It skips drafts and ignores optional failing checks. GitHub enforces required checks and reviews.</p>
       <div class="install">
         <code id="cmd">gh extension install Gitguy268/gh-merge</code>
         <button class="copy" type="button" data-copy="cmd">Copy</button>
@@ -105,10 +105,12 @@ gh merge --dry-run
 gh merge
 
 <span class="c"># every repo you own, only Dependabot, and ask it to rebase conflicts</span>
-gh merge --all --author app/dependabot --rebase-dependabot
+gh merge --all --auto --author app/dependabot --rebase-dependabot
 
-<span class="c"># can't merge yet? turn on auto-merge instead</span>
-gh merge --auto</pre>
+<span class="c"># preview once, then retry across all your repositories</span>
+gh merge --all --auto --dry-run
+gh merge --all --auto --yes</pre>
+      <p><strong>One confirmation includes newly opened matching PRs.</strong> With <code>--auto</code>, each merge round that makes progress triggers an immediate refresh. Otherwise the command retries every 30 seconds. It stops when clear, only drafts remain or ten minutes pass without a merge. Use <code>--limit</code> to cap distinct matches per repo across the run.</p>
     </section>
 
     <section>
@@ -116,13 +118,13 @@ gh merge --auto</pre>
       <div class="grid">
         <div class="card"><h3>One repo or all of them</h3><p>The repo you're in, <code>-R owner/name</code>, every repo you own with <code>--all</code>, or an org with <code>--owner</code>. Archived repos are skipped.</p></div>
         <div class="card"><h3>One at a time</h3><p>After each merge it checks the next pull request again, because merging one often puts the next into conflict.</p></div>
-        <div class="card"><h3>Your repo's rules</h3><p>It uses the merge method your repo allows, unless you pick one. Branch protection still applies, and <code>--auto</code> turns on auto-merge instead.</p></div>
+        <div class="card"><h3>Your repo's rules</h3><p>It uses the merge method your repo allows, unless you pick one. For protected PRs, <code>--auto</code> requests GitHub auto-merge and monitors the queue. Pending PRs can merge after exit.</p></div>
       </div>
     </section>
 
     <section id="agents">
       <h2>With or without an AI coding agent</h2>
-      <p>Run it yourself, or let Claude Code, Codex, opencode or another agent run it. When there's no terminal it never asks a question: without <code>--yes</code> it prints the plan and exits with code 2. <code>--json</code> gives a result for every pull request.</p>
+      <p>Run it yourself, or let Claude Code, Codex, opencode or another agent run it. When there's no terminal it never asks a question: without <code>--yes</code> it prints the plan and exits with code 2. <code>--json</code> gives one final result per pull request. <code>merged</code> means completed and <code>auto-merge</code> means pending.</p>
       <pre><span class="c"># teach your agents the tool (Claude Code, Codex, opencode, ~/.agents)</span>
 gh merge install-skill
 
@@ -133,7 +135,7 @@ gh merge --all --yes --json</pre>
         <tr><td><code>0</code></td><td>done, or nothing to do</td></tr>
         <tr><td><code>1</code></td><td>error</td></tr>
         <tr><td><code>2</code></td><td>nothing merged: not confirmed</td></tr>
-        <tr><td><code>3</code></td><td>some pull requests were skipped or failed (drafts don't count)</td></tr>
+        <tr><td><code>3</code></td><td>some pull requests are pending, skipped or failed (drafts don't count)</td></tr>
       </table>
     </section>
   </main>

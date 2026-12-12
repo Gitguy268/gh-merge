@@ -5,7 +5,7 @@ description: Merge all open GitHub pull requests in a repo, or across every repo
 
 # gh-merge
 
-`gh merge` is a gh CLI extension that merges every open pull request GitHub can merge. It skips drafts and PRs with conflicts, and it ignores CI status.
+`gh merge` is a gh CLI extension that merges every open pull request GitHub can merge. It skips drafts and ignores optional CI failures. GitHub enforces required checks and reviews.
 
 Install it with `gh extension install Gitguy268/gh-merge`. You need gh logged in (`gh auth status`).
 
@@ -21,6 +21,12 @@ gh merge --owner ORG --dry-run --json     # every repo of an org
 
 Once the user agrees, run the same command with `--yes` in place of `--dry-run`.
 
+For continuous mode, preview with `gh merge --all --auto --dry-run --json` or use the requested repo and filters. Get explicit agreement to include newly opened matching PRs before replacing `--dry-run` with `--yes`. A preview is always one read-only pass. Without `--auto`, the command makes one pass over up to 100 PRs per repo by default.
+
+With `--auto`, the default is all matching PRs. An explicit `--limit` caps distinct matches per repo across the run. It refreshes after productive rounds and retries every 30 seconds when blocked. It stops when clear, only drafts remain or ten minutes pass without a merge. Only use `--rebase-dependabot` when requested. It posts one comment per conflicted Dependabot PR per run.
+
+Report each PR's final outcome once. `merged` means completed. `auto-merge` means pending on GitHub and can still complete after exit.
+
 When there's no terminal (an agent, CI or a pipe), `gh merge` never prompts. Without `--yes` it only prints the plan and exits with 2.
 
 ## Useful flags
@@ -32,7 +38,7 @@ When there's no terminal (an agent, CI or a pipe), `gh merge` never prompts. Wit
 | `--label NAME` | only PRs with this label (repeatable, all must match) |
 | `--base main` | only PRs into this branch |
 | `-m squash\|merge\|rebase` | merge method (default: the repo's allowed one, squash first) |
-| `--auto` | when GitHub refuses a merge (required checks or reviews), turn on auto-merge instead |
+| `--auto` | retry matching PRs and monitor GitHub auto-merge |
 | `-d` | delete the head branch after merging |
 | `--rebase-dependabot` | comment `@dependabot rebase` on conflicted Dependabot PRs |
 | `--json` | machine-readable output |
@@ -45,7 +51,7 @@ Exit codes:
 - 0: done, or nothing to do
 - 1: error
 - 2: nothing merged because there was no `--yes`, or the user said no
-- 3: some PRs were skipped or failed (drafts don't count)
+- 3: some PRs are pending, skipped or failed (drafts don't count)
 
 Merging one PR can put the next one into conflict. When that happens, tell the user which PRs were left, and suggest `--rebase-dependabot` for Dependabot PRs.
 

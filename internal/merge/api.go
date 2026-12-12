@@ -42,6 +42,10 @@ type PR struct {
 	BaseRef    string
 	HeadRef    string
 	HeadRefID  string
+	HeadOID    string
+	BranchOID  string
+	Repository string
+	Queued     bool
 	CrossRepo  bool
 	Labels     []string
 }
@@ -130,21 +134,29 @@ func OwnerRepos(c Doer, owner string) ([]Repo, error) {
 }
 
 const prFields = `id number title url isDraft mergeable mergeStateStatus state
-  baseRefName headRefName headRef{id} isCrossRepository author{login}
+  baseRefName headRefName headRefOid headRef{id target{oid}} repository{nameWithOwner}
+  autoMergeRequest{enabledAt} isInMergeQueue isCrossRepository author{login}
   labels(first:30){nodes{name}}`
 
 type prNode struct {
-	ID                string
-	Number            int
-	Title             string
-	URL               string
-	IsDraft           bool
-	Mergeable         string
-	MergeStateStatus  string
-	State             string
-	BaseRefName       string
-	HeadRefName       string
-	HeadRef           *struct{ ID string }
+	ID               string
+	Number           int
+	Title            string
+	URL              string
+	IsDraft          bool
+	Mergeable        string
+	MergeStateStatus string
+	State            string
+	BaseRefName      string
+	HeadRefName      string
+	HeadRefOid       string
+	HeadRef          *struct {
+		ID     string
+		Target struct{ Oid string }
+	}
+	Repository        struct{ NameWithOwner string }
+	AutoMergeRequest  *struct{ EnabledAt string }
+	IsInMergeQueue    bool
 	IsCrossRepository bool
 	Author            *struct{ Login string }
 	Labels            struct{ Nodes []struct{ Name string } }
@@ -154,10 +166,12 @@ func (n prNode) pr() PR {
 	p := PR{
 		ID: n.ID, Number: n.Number, Title: n.Title, URL: n.URL, IsDraft: n.IsDraft,
 		Mergeable: n.Mergeable, MergeState: n.MergeStateStatus, State: n.State,
+		HeadOID: n.HeadRefOid, Repository: n.Repository.NameWithOwner, Queued: n.AutoMergeRequest != nil || n.IsInMergeQueue,
 		BaseRef: n.BaseRefName, HeadRef: n.HeadRefName, CrossRepo: n.IsCrossRepository,
 	}
 	if n.HeadRef != nil {
 		p.HeadRefID = n.HeadRef.ID
+		p.BranchOID = n.HeadRef.Target.Oid
 	}
 	if n.Author != nil {
 		p.Author = n.Author.Login
@@ -171,7 +185,7 @@ func (n prNode) pr() PR {
 }
 
 // OpenPRs lists up to limit open pull requests, oldest first.
-func OpenPRs(c Doer, r Repo, limit int) ([]PR, error) {
+func OpenPRs(c Doer, r Repo, limit int, filter Filter) ([]PR, error) {
 	q := `query($owner:String!,$name:String!,$first:Int!,$after:String){repository(owner:$owner,name:$name){
   pullRequests(states:OPEN,first:$first,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){
     nodes{` + prFields + `} pageInfo{hasNextPage endCursor}}}}`
@@ -179,6 +193,9 @@ func OpenPRs(c Doer, r Repo, limit int) ([]PR, error) {
 	var after interface{}
 	for len(out) < limit {
 		first := min(limit-len(out), 100)
+		if len(filter.Authors) > 0 || len(filter.Labels) > 0 || filter.Base != "" {
+			first = 100
+		}
 		var resp struct {
 			Repository *struct {
 				PullRequests struct {
@@ -198,7 +215,12 @@ func OpenPRs(c Doer, r Repo, limit int) ([]PR, error) {
 			return nil, fmt.Errorf("repository %s not found", r.FullName())
 		}
 		for _, n := range resp.Repository.PullRequests.Nodes {
-			out = append(out, n.pr())
+			if pr := n.pr(); filter.Match(pr) {
+				out = append(out, pr)
+				if len(out) == limit {
+					return out, nil
+				}
+			}
 		}
 		pi := resp.Repository.PullRequests.PageInfo
 		if !pi.HasNextPage {
@@ -223,12 +245,12 @@ func GetPR(c Doer, id string) (PR, error) {
 }
 
 // MergePR merges a pull request now.
-func MergePR(c Doer, id, method string) error {
+func MergePR(c Doer, id, method, oid string) error {
 	var resp struct {
 		MergePullRequest struct{ PullRequest struct{ Merged bool } }
 	}
-	q := `mutation($id:ID!,$method:PullRequestMergeMethod!){mergePullRequest(input:{pullRequestId:$id,mergeMethod:$method}){pullRequest{merged}}}`
-	if err := c.Do(q, map[string]interface{}{"id": id, "method": strings.ToUpper(method)}, &resp); err != nil {
+	q := `mutation($id:ID!,$method:PullRequestMergeMethod!,$oid:GitObjectID!){mergePullRequest(input:{pullRequestId:$id,mergeMethod:$method,expectedHeadOid:$oid}){pullRequest{merged}}}`
+	if err := c.Do(q, map[string]interface{}{"id": id, "method": strings.ToUpper(method), "oid": oid}, &resp); err != nil {
 		return err
 	}
 	if !resp.MergePullRequest.PullRequest.Merged {
@@ -238,10 +260,10 @@ func MergePR(c Doer, id, method string) error {
 }
 
 // EnableAutoMerge turns on auto-merge, so GitHub merges once requirements pass.
-func EnableAutoMerge(c Doer, id, method string) error {
+func EnableAutoMerge(c Doer, id, method, oid string) error {
 	var resp map[string]interface{}
-	q := `mutation($id:ID!,$method:PullRequestMergeMethod!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:$method}){clientMutationId}}`
-	return c.Do(q, map[string]interface{}{"id": id, "method": strings.ToUpper(method)}, &resp)
+	q := `mutation($id:ID!,$method:PullRequestMergeMethod!,$oid:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:$method,expectedHeadOid:$oid}){clientMutationId}}`
+	return c.Do(q, map[string]interface{}{"id": id, "method": strings.ToUpper(method), "oid": oid}, &resp)
 }
 
 // DeleteRef deletes a branch by ref node ID.

@@ -200,7 +200,7 @@ func TestExecuteRefusedWithAndWithoutAuto(t *testing.T) {
 func TestExecuteAutoMergeAlsoFails(t *testing.T) {
 	s := server()
 	s.AutoErr = "Auto merge is not allowed for this repository"
-	s.PRs = []*fakegh.PR{{Repo: "me/app", Number: 1, MergeError: "Base branch was modified"}}
+	s.PRs = []*fakegh.PR{{Repo: "me/app", Number: 1, MergeState: "BLOCKED", MergeError: "Required review missing"}}
 	o, _ := opts()
 	o.Auto = true
 	items, _ := merge.Plan(s, repos(t, s), o)

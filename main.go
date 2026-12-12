@@ -4,13 +4,17 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"os/signal"
 	"runtime/debug"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Gitguy268/gh-merge/internal/merge"
@@ -42,7 +46,11 @@ USAGE
   gh merge install-skill [AGENT]   add the gh-merge skill for AI coding agents
   gh merge version
 
-Drafts and PRs with conflicts are skipped. CI status is ignored.
+Drafts are skipped. Optional failing checks do not block a merge.
+With --auto, one confirmation includes newly opened matching PRs. Refresh
+after each productive round, otherwise retry every 30s. Stop when clear,
+only drafts remain, or 10 minutes pass without a merge. GitHub auto-merge
+stays enabled for pending PRs after exit.
 
 TARGET
   -R, --repo OWNER/NAME   one repository (default: the repo in this folder)
@@ -54,16 +62,16 @@ FILTER
       --author LOGIN      only PRs by this author, e.g. app/dependabot (repeatable)
       --label NAME        only PRs with this label (repeatable; all must match)
       --base BRANCH       only PRs into this branch
-  -L, --limit N           at most N PRs per repo (default 100)
+  -L, --limit N           at most N PRs per repo per run (default 100, unlimited with --auto)
 
 MERGE
   -m, --method METHOD     merge, squash or rebase (default: what the repo allows, squash first)
-      --auto              if GitHub refuses a merge, turn on auto-merge instead
+      --auto              retry the backlog and use GitHub auto-merge for protected PRs
   -d, --delete-branch     delete the head branch after merging
       --rebase-dependabot comment "@dependabot rebase" on conflicted Dependabot PRs
 
 OUTPUT
-  -n, --dry-run           show what would happen; change nothing
+  -n, --dry-run           preview once without changes, even with --auto
   -y, --yes               merge without asking
       --json              JSON output (never asks; needs --yes to merge)
 
@@ -74,7 +82,7 @@ EXIT CODES
   0  done, or nothing to do
   1  error
   2  nothing merged: not confirmed
-  3  some PRs were skipped or failed (drafts don't count)
+  3  some PRs are pending, skipped or failed (drafts don't count)
 `
 
 type multiFlag []string
@@ -106,7 +114,7 @@ func main() {
 		color:       t.IsColorEnabled(),
 		home:        home,
 		newClient: func(host string) (merge.Doer, error) {
-			return api.NewGraphQLClient(api.ClientOptions{Host: host})
+			return api.NewGraphQLClient(api.ClientOptions{Host: host, Timeout: 30 * time.Second})
 		},
 		currentRepo: repository.Current,
 		sleep:       time.Sleep,
@@ -196,8 +204,24 @@ func (a *app) run(args []string) int {
 		}
 	}
 
+	if auto {
+		explicit := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "limit" || f.Name == "L" {
+				explicit = true
+			}
+		})
+		if !explicit {
+			limit = math.MaxInt
+		}
+	}
 	style := merge.Style{Color: a.color && !asJSON}
-	client, repos, err := a.resolveRepos(repoFlag, all, owner, forks)
+	client, reload, err := a.target(repoFlag, all, owner, forks)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "gh merge: %v\n", err)
+		return exitError
+	}
+	repos, err := reload(client)
 	if err != nil {
 		fmt.Fprintf(a.stderr, "gh merge: %v\n", err)
 		return exitError
@@ -243,12 +267,15 @@ func (a *app) run(args []string) int {
 				return exitError
 			}
 		}
-		if code == exitOK && len(repoErrs) > 0 {
+		if code == exitOK && len(report.Errors) > 0 {
 			return exitError
 		}
 		return code
 	}
 
+	if auto && len(repoErrs) > 0 {
+		return finish(preview, false, exitError)
+	}
 	if len(items) == 0 {
 		if !asJSON {
 			fmt.Fprintln(a.stdout, "No open pull requests found.")
@@ -269,10 +296,17 @@ func (a *app) run(args []string) int {
 		return finish(preview, false, exitOK)
 	}
 
-	if t.WouldMerge == 0 && !rebaseDB {
+	canRetry := rebaseDB
+	if auto {
+		canRetry = planCode == exitIncomplete
+	}
+	if t.WouldMerge == 0 && !canRetry {
 		if !asJSON {
 			merge.Table(a.stdout, style, preview)
 			fmt.Fprintln(a.stdout, "\nNothing GitHub can merge right now.")
+		}
+		if auto && yes {
+			return finish(asSkipped(preview), true, exitOK)
 		}
 		return finish(preview, yes, planCode)
 	}
@@ -282,11 +316,19 @@ func (a *app) run(args []string) int {
 			if !asJSON {
 				merge.Table(a.stdout, style, preview)
 			}
-			fmt.Fprintf(a.stderr, "\nNot merging: no --yes given and no terminal to ask. Run again with --yes to merge %d pull request(s).\n", t.WouldMerge)
+			if auto {
+				fmt.Fprintln(a.stderr, "Not merging. --yes authorizes retries and newly opened matching PRs.")
+			} else {
+				fmt.Fprintf(a.stderr, "\nNot merging: no --yes given and no terminal to ask. Run again with --yes to merge %d pull request(s).\n", t.WouldMerge)
+			}
 			return finish(preview, false, exitNotConfirmed)
 		}
 		merge.Table(a.stdout, style, preview)
-		fmt.Fprintf(a.stdout, "\nMerge %d pull request(s) in %d repo(s)? [y/N] ", t.WouldMerge, len(reposWithWork))
+		if auto {
+			fmt.Fprint(a.stdout, "\nMerge matching PRs, including newly opened matching PRs, until clear or 10m without a merge? GitHub can still merge queued PRs after exit. [y/N] ")
+		} else {
+			fmt.Fprintf(a.stdout, "\nMerge %d pull request(s) in %d repo(s)? [y/N] ", t.WouldMerge, len(reposWithWork))
+		}
 		line, _ := bufio.NewReader(a.stdin).ReadString('\n')
 		switch strings.ToLower(strings.TrimSpace(line)) {
 		case "y", "yes":
@@ -299,7 +341,25 @@ func (a *app) run(args []string) int {
 	if !asJSON {
 		opts.Progress = func(r merge.Result) { fmt.Fprintln(a.stdout, merge.Line(style, r)) }
 	}
-	results := merge.Execute(client, items, opts)
+	var results []merge.Result
+	if auto {
+		if !asJSON {
+			opts.Status = func(s string) { fmt.Fprintln(a.stderr, s) }
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		err := merge.RunAuto(ctx, client, items, opts, reload, &report)
+		results = report.Results
+		if err != nil {
+			fmt.Fprintf(a.stderr, "gh merge: %v\n", err)
+			if len(report.Errors) == 0 {
+				report.Errors = append(report.Errors, merge.RepoError{Error: err.Error()})
+			}
+			return finish(results, true, exitError)
+		}
+	} else {
+		results = merge.Execute(client, items, opts)
+	}
 	if !asJSON {
 		fmt.Fprintf(a.stdout, "\n%s.\n", merge.Count(results))
 	}
@@ -322,7 +382,7 @@ func asSkipped(rs []merge.Result) []merge.Result {
 	return out
 }
 
-func (a *app) resolveRepos(repoFlag string, all bool, owner string, forks bool) (merge.Doer, []merge.Repo, error) {
+func (a *app) target(repoFlag string, all bool, owner string, forks bool) (merge.Doer, func(merge.Doer) ([]merge.Repo, error), error) {
 	if all || owner != "" {
 		c, err := a.newClient("")
 		if err != nil {
@@ -333,26 +393,30 @@ func (a *app) resolveRepos(repoFlag string, all bool, owner string, forks bool) 
 				return nil, nil, err
 			}
 		}
-		list, err := merge.OwnerRepos(c, owner)
-		if err != nil {
-			return nil, nil, err
-		}
-		var out []merge.Repo
-		readOnly := 0
-		for _, r := range list {
-			if r.Archived || (r.Fork && !forks) {
-				continue
+		first := true
+		return c, func(c merge.Doer) ([]merge.Repo, error) {
+			list, err := merge.OwnerRepos(c, owner)
+			if err != nil {
+				return nil, err
 			}
-			if !r.CanWrite {
-				readOnly++
-				continue
+			var out []merge.Repo
+			readOnly := 0
+			for _, r := range list {
+				if r.Archived || (r.Fork && !forks) {
+					continue
+				}
+				if !r.CanWrite {
+					readOnly++
+					continue
+				}
+				out = append(out, r)
 			}
-			out = append(out, r)
-		}
-		if readOnly > 0 {
-			fmt.Fprintf(a.stderr, "Skipping %d repositories you can't merge in (no write access).\n", readOnly)
-		}
-		return c, out, nil
+			if first && readOnly > 0 {
+				fmt.Fprintf(a.stderr, "Skipping %d repositories you can't merge in (no write access).\n", readOnly)
+			}
+			first = false
+			return out, nil
+		}, nil
 	}
 
 	var r repository.Repository
@@ -372,17 +436,19 @@ func (a *app) resolveRepos(repoFlag string, all bool, owner string, forks bool) 
 	if err != nil {
 		return nil, nil, err
 	}
-	repo, err := merge.GetRepo(c, r.Owner, r.Name)
-	if err != nil {
-		return nil, nil, err
-	}
-	if repo.Archived {
-		return nil, nil, fmt.Errorf("%s is archived", repo.FullName())
-	}
-	if !repo.CanWrite {
-		return nil, nil, fmt.Errorf("you don't have write access to %s, so you can't merge there", repo.FullName())
-	}
-	return c, []merge.Repo{repo}, nil
+	return c, func(c merge.Doer) ([]merge.Repo, error) {
+		repo, err := merge.GetRepo(c, r.Owner, r.Name)
+		if err != nil {
+			return nil, err
+		}
+		if repo.Archived {
+			return nil, fmt.Errorf("%s is archived", repo.FullName())
+		}
+		if !repo.CanWrite {
+			return nil, fmt.Errorf("you don't have write access to %s, so you can't merge there", repo.FullName())
+		}
+		return []merge.Repo{repo}, nil
+	}, nil
 }
 
 func (a *app) installSkill(args []string) int {

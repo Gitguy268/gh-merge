@@ -17,7 +17,7 @@
 
 </div>
 
-`gh merge` is an extension for the [GitHub CLI](https://github.com/cli/cli). It lists the open pull requests in a repository, or in every repository you own, shows you what it will do, and merges them one at a time. Drafts and pull requests with conflicts are skipped. CI status is ignored: if GitHub accepts the merge, it happens.
+`gh merge` is an extension for the [GitHub CLI](https://github.com/cli/cli). It lists the open pull requests in a repository, or in every repository you own, shows you what it will do, and merges them one at a time. It skips drafts. Conflicts are skipped on a single pass and retried with `--auto`. Optional failing checks do not block merges. GitHub still enforces required checks and reviews.
 
 You can run it yourself, or an AI coding agent such as Claude Code, Codex or opencode can run it for you. It never asks a question when there's no terminal, it has JSON output, and it ships a skill file that tells agents how to use it safely.
 
@@ -27,7 +27,7 @@ You can run it yourself, or an AI coding agent such as Claude Code, Codex or ope
 | --- | --- |
 | gh extension | `gh extension install Gitguy268/gh-merge` |
 | Homebrew (macOS, Linux) | `brew install gitguy268/tap/gh-merge` installs the `gh-merge` command (new Homebrew asks for `brew trust gitguy268/tap` once first) |
-| Go 1.26+ | `go install github.com/Gitguy268/gh-merge@latest` |
+| Go 1.27+ | `go install github.com/Gitguy268/gh-merge@latest` |
 | From source | `git clone https://github.com/Gitguy268/gh-merge && cd gh-merge && go build && gh extension install .` |
 
 You need [gh](https://cli.github.com) logged in (`gh auth login`). gh merge uses the same login. The binary also works on its own as `gh-merge`, with the same flags. That's what Homebrew and `go install` give you, because gh only runs extensions it installed itself. For `gh merge`, use `gh extension install`.
@@ -47,11 +47,24 @@ gh merge --owner my-org     # every repo of a user or organization
 Common cases:
 
 ```sh
-gh merge --all --author app/dependabot --rebase-dependabot   # clear the Dependabot backlog
+gh merge --all --auto --author app/dependabot --rebase-dependabot  # wait for rebases
 gh merge --label ready -m rebase -d                          # labelled PRs, rebase, delete branches
-gh merge --auto                                              # can't merge yet? turn on auto-merge
+gh merge --auto                                              # retry in the current repo
 gh merge --all --yes --json                                  # scripts and CI
 ```
+
+### Clear the backlog in one run
+
+```sh
+gh merge --all --auto --dry-run --json   # preview the current matches once
+gh merge --all --auto --yes              # include new matches while running
+```
+
+**One confirmation covers newly opened matching PRs**, including those in previously empty repositories. Keep the same filters on both commands. Use `--author`, `--base`, `--label` or `-R` to narrow the scope. Without `--auto`, the command still makes one pass.
+
+After a round with a merge, gh merge refreshes immediately. Otherwise it shows what's blocked and waits 30 seconds. It stops when the backlog is clear, only drafts remain, or ten minutes have passed since the last merge. Each completed merge restarts that clock. Asking Dependabot to rebase or enabling GitHub auto-merge does not.
+
+Protected PRs can stay queued on GitHub after the command exits, even if you stop it with Ctrl+C. A rate limit or connection failure stops the run. Check the report before trying again. With `-d`, the command can only clean up branches for merges it performs or queues and observes during the run.
 
 ## AI coding agents
 
@@ -59,7 +72,7 @@ gh merge works the same with or without an agent. These rules keep an agent from
 
 - **No terminal, no prompt.** When stdin or stdout isn't a terminal (an agent's shell, CI, a pipe), gh merge never asks. Without `--yes` it prints the plan and exits with code 2, merging nothing.
 - **`--json`** returns every pull request with an `action` (`would-merge`, `would-skip`, `merged`, `auto-merge`, `skipped`, `failed`) and a `reason`, plus totals.
-- **Exit codes** tell the agent how it went: 0 done, 1 error, 2 not confirmed, 3 some PRs were skipped or failed.
+- **Exit codes** tell the agent how it went: 0 done, 1 error, 2 not confirmed, 3 some PRs are pending, skipped or failed (drafts excluded).
 
 Teach your agent the tool with one command:
 
@@ -93,12 +106,12 @@ Merging many pull requests at once can't be undone, so Claude Code's permission 
 | `--author LOGIN` | Only PRs by this author. `app/dependabot`, `dependabot[bot]` and `dependabot` all work. Repeatable. |
 | `--label NAME` | Only PRs with this label. Repeatable, and all must match. |
 | `--base BRANCH` | Only PRs into this branch. |
-| `-L`, `--limit N` | At most N PRs per repo (default 100). |
+| `-L`, `--limit N` | Single pass examines the first N open PRs per repo (default 100). With `--auto`, count up to N distinct matching PRs per repo across the whole run, including drafts. Defaults to all matches. |
 | `-m`, `--method M` | `merge`, `squash` or `rebase`. The default is what the repo allows, trying squash first, then merge, then rebase. |
-| `--auto` | When GitHub refuses a merge (required checks or reviews), turn on auto-merge instead. |
+| `--auto` | Refresh the backlog, retry blocked PRs and monitor GitHub auto-merge. |
 | `-d`, `--delete-branch` | Delete the head branch after merging. Branches in forks are left alone. |
-| `--rebase-dependabot` | Comment `@dependabot rebase` on Dependabot PRs that have conflicts. |
-| `-n`, `--dry-run` | Show what would happen and change nothing. |
+| `--rebase-dependabot` | Comment `@dependabot rebase` once per conflicted Dependabot PR per run. Otherwise no comments are posted. |
+| `-n`, `--dry-run` | Preview once and change nothing, even with `--auto`. |
 | `-y`, `--yes` | Merge without asking. |
 | `--json` | JSON output. Never asks, so it needs `--yes` to merge. |
 
@@ -110,15 +123,15 @@ Merging many pull requests at once can't be undone, so Claude Code's permission 
 | --- | --- |
 | Draft | skips it (doesn't count as a problem in the exit code) |
 | Conflicts (`CONFLICTING`, `DIRTY`) | skips it, and with `--rebase-dependabot` asks Dependabot to rebase |
-| Not computed yet (`UNKNOWN`) | asks again, up to 5 times over about 10 seconds, then tries anyway |
+| Not computed yet (`UNKNOWN`) | single pass polls up to 5 times then tries anyway. With `--auto`, waits for a definite answer |
 | Failing or pending checks (`UNSTABLE`) | merges |
-| Branch protection (`BLOCKED`), behind base (`BEHIND`) | tries, and if GitHub refuses, reports why (or turns on auto-merge with `--auto`) |
+| Branch protection (`BLOCKED`), behind base (`BEHIND`) | single pass tries the merge. With `--auto`, requests GitHub auto-merge and watches the queue |
 | Anything else | merges |
 
 <details>
 <summary>Why one at a time, and why it re-checks</summary>
 
-Merging one pull request often puts the next one into conflict. Dependabot updates that touch the same lockfile are the usual case. So after each merge in a repository, gh merge reads the next pull request's state again before merging it, and skips it if it now conflicts. Run gh merge again once Dependabot has rebased, or use `--rebase-dependabot` to ask it to.
+Merging one pull request often puts the next one into conflict. Dependabot updates that touch the same lockfile are the usual case. So after each merge in a repository, gh merge reads the next pull request's state again before merging it, and skips it if it now conflicts. With `--auto`, the command checks eligibility again before each attempt and retries after a rebase. GitHub checks the expected head SHA for both immediate merges and auto-merge requests.
 
 </details>
 
@@ -146,14 +159,14 @@ Merging one pull request often puts the next one into conflict. Dependabot updat
 }
 ```
 
-`errors` lists repositories that couldn't be read.
+Each PR appears once with its final outcome. `merged` counts completed merges. `auto-merge` (in `totals.autoMerge`) means still pending on GitHub and results in exit code 3. `errors` lists repository or run errors.
 
 </details>
 
 <details>
 <summary>How it talks to GitHub</summary>
 
-gh merge uses the GitHub GraphQL API through [go-gh](https://github.com/cli/go-gh), the library gh itself uses for extensions. Auth, the GitHub host (`GH_HOST`, GitHub Enterprise) and `GH_TOKEN` work the same as in gh. It sends one request per repository to list pull requests (repositories with none cost nothing extra), one per merge, and a few more to re-check state. It doesn't clone anything or touch your local git checkout.
+gh merge uses the GitHub GraphQL API through [go-gh](https://github.com/cli/go-gh), the library gh itself uses for extensions. Auth, the GitHub host (`GH_HOST`, GitHub Enterprise) and `GH_TOKEN` work the same as in gh. It lists PRs in pages of up to 100, skips empty repositories and checks state again before merging. It doesn't clone anything or touch your local git checkout.
 
 </details>
 

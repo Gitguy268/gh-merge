@@ -19,10 +19,11 @@ func TestLiveMutationsAreValid(t *testing.T) {
 		t.Skip("no gh login:", err)
 	}
 	const bogus = "PR_kwDOdoesnotexist000"
+	const oid = "0123456789012345678901234567890123456789"
 	calls := map[string]error{
-		"mergePullRequest (squash)":  merge.MergePR(c, bogus, "squash"),
-		"mergePullRequest (rebase)":  merge.MergePR(c, bogus, "rebase"),
-		"enablePullRequestAutoMerge": merge.EnableAutoMerge(c, bogus, "merge"),
+		"mergePullRequest (squash)":  merge.MergePR(c, bogus, "squash", oid),
+		"mergePullRequest (rebase)":  merge.MergePR(c, bogus, "rebase", oid),
+		"enablePullRequestAutoMerge": merge.EnableAutoMerge(c, bogus, "merge", oid),
 		"deleteRef":                  merge.DeleteRef(c, "REF_kwDOdoesnotexist000"),
 		"addComment":                 merge.Comment(c, bogus, "test"),
 	}

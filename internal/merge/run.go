@@ -10,7 +10,7 @@ import (
 type Options struct {
 	Filter           Filter
 	Method           string // "" picks the repo's preferred allowed method
-	Auto             bool   // enable auto-merge when a merge is refused
+	Auto             bool   // refresh and retry outstanding PRs
 	DeleteBranch     bool
 	RebaseDependabot bool
 	Limit            int // max PRs per repo
@@ -18,6 +18,9 @@ type Options struct {
 	PollDelay        time.Duration
 	Sleep            func(time.Duration) // nil means time.Sleep
 	Progress         func(Result)        // called after each PR while merging
+	Status           func(string)
+	rebases          map[string]string
+	enabled          map[string]string
 }
 
 func (o Options) sleep(d time.Duration) {
@@ -82,13 +85,20 @@ func Plan(c Doer, repos []Repo, o Options) ([]Item, []RepoError) {
 			continue
 		}
 		method, methodErr := PickMethod(r, o.Method)
-		prs, err := OpenPRs(c, r, o.Limit)
+		var filter Filter
+		if o.Auto {
+			filter = o.Filter
+		}
+		prs, err := OpenPRs(c, r, o.Limit, filter)
 		if err != nil {
 			errs = append(errs, RepoError{Repo: r.FullName(), Error: err.Error()})
+			if o.Auto {
+				break
+			}
 			continue
 		}
 		for _, p := range prs {
-			if !o.Filter.Match(p) {
+			if !o.Auto && !o.Filter.Match(p) {
 				continue
 			}
 			it := Item{Repo: r, PR: p, Method: method}
@@ -96,11 +106,19 @@ func Plan(c Doer, repos []Repo, o Options) ([]Item, []RepoError) {
 				it.Decision, it.Reason = Skip, methodErr.Error()
 			} else {
 				it.Decision, it.Reason = Classify(p)
+				if o.Auto && p.MergeState == "BLOCKED" && it.Decision == Attempt {
+					it.Reason = "waiting for required checks or reviews"
+				}
+				if o.Auto && p.Queued && it.Decision == Attempt {
+					it.Decision, it.Reason = Skip, "queued on GitHub"
+				}
 			}
 			items = append(items, it)
 		}
 	}
-	resolvePending(c, items, o)
+	if !o.Auto {
+		resolvePending(c, items, o)
+	}
 	return items, errs
 }
 
@@ -142,7 +160,7 @@ func resolvePending(c Doer, items []Item, o Options) {
 func Preview(items []Item) []Result {
 	out := make([]Result, 0, len(items))
 	for _, it := range items {
-		if it.Decision == Skip {
+		if it.Decision != Attempt {
 			out = append(out, result(it, ActWouldSkip, it.Reason))
 		} else {
 			out = append(out, result(it, ActWouldMerge, it.Reason))
@@ -171,43 +189,97 @@ func Execute(c Doer, items []Item, o Options) []Result {
 }
 
 func executeOne(c Doer, it Item, stale bool, o Options) Result {
-	if it.Decision != Skip && stale {
-		if p, err := GetPR(c, it.PR.ID); err == nil {
-			it.PR = p
-			it.Decision, it.Reason = Classify(p)
-			for try := 0; it.Decision == Pending && try < o.Polls; try++ {
-				o.sleep(o.PollDelay)
-				if p, err = GetPR(c, it.PR.ID); err == nil {
-					it.PR = p
-					it.Decision, it.Reason = Classify(p)
-				}
+	// The refreshed list is sufficient for PRs that need no mutation.
+	rebase := it.Reason == "merge conflict" && o.RebaseDependabot && IsDependabot(it.PR) && o.rebases[it.PR.ID] == ""
+	if (o.Auto && (it.Decision == Attempt || rebase)) || (stale && it.Decision != Skip) {
+		p, err := GetPR(c, it.PR.ID)
+		if err != nil {
+			return result(it, ActFailed, cleanErr(err))
+		}
+		it.PR = p
+		if !strings.EqualFold(p.Repository, it.Repo.FullName()) || !o.Filter.Match(p) {
+			return result(it, ActSkipped, "no longer matches")
+		}
+		if p.State == "MERGED" {
+			return observedMerge(c, it, o)
+		}
+		it.Decision, it.Reason = Classify(p)
+		if !o.Auto && it.Decision == Pending {
+			items := []Item{it}
+			resolvePending(c, items, o)
+			it = items[0]
+			if !o.Filter.Match(it.PR) {
+				return result(it, ActSkipped, "no longer matches")
 			}
 		}
 	}
-	if it.Decision == Skip {
-		reason := it.Reason
-		if reason == "merge conflict" && o.RebaseDependabot && IsDependabot(it.PR) {
-			if err := Comment(c, it.PR.ID, "@dependabot rebase"); err == nil {
-				reason += "; asked Dependabot to rebase"
-			} else {
-				reason += "; rebase comment failed: " + err.Error()
+	p := it.PR
+	reason := it.Reason
+	if reason == "merge conflict" && o.RebaseDependabot && IsDependabot(p) {
+		note := o.rebases[p.ID]
+		if note == "" {
+			note = "; asked Dependabot to rebase"
+			if err := Comment(c, p.ID, "@dependabot rebase"); err != nil {
+				note = "; rebase comment failed: " + cleanErr(err)
+			}
+			if o.rebases != nil {
+				o.rebases[p.ID] = note
 			}
 		}
+		reason += note
+	}
+	if o.Auto && p.Queued && reason != "draft" && p.State == "OPEN" {
+		return result(it, ActAutoMerge, queueReason(reason))
+	}
+	if it.Decision != Attempt {
 		return result(it, ActSkipped, reason)
 	}
-
-	err := MergePR(c, it.PR.ID, it.Method)
-	if err != nil {
-		if o.Auto {
-			if aerr := EnableAutoMerge(c, it.PR.ID, it.Method); aerr == nil {
-				return result(it, ActAutoMerge, "will merge when requirements pass ("+cleanErr(err)+")")
-			} else {
-				return result(it, ActFailed, cleanErr(err)+"; auto-merge: "+cleanErr(aerr))
-			}
+	if p.HeadOID == "" || p.State != "OPEN" {
+		return result(it, ActFailed, "missing head SHA or open state")
+	}
+	if o.Auto && (p.MergeState == "BLOCKED" || p.MergeState == "BEHIND") {
+		if o.enabled[p.ID] == p.HeadOID {
+			return result(it, ActSkipped, "GitHub auto-merge was disabled")
 		}
+		if err := EnableAutoMerge(c, p.ID, it.Method, p.HeadOID); err != nil {
+			return result(it, ActFailed, "auto-merge: "+cleanErr(err))
+		}
+		if o.enabled != nil {
+			o.enabled[p.ID] = p.HeadOID
+		}
+		return result(it, ActAutoMerge, queueReason(it.Reason))
+	}
+	if err := MergePR(c, p.ID, it.Method, p.HeadOID); err != nil {
 		return result(it, ActFailed, cleanErr(err))
 	}
+	if o.Auto && o.DeleteBranch && !p.CrossRepo {
+		fresh, err := GetPR(c, p.ID)
+		if err != nil {
+			return result(it, ActMerged, "branch not deleted: "+cleanErr(err))
+		}
+		if fresh.HeadRefID != "" && (fresh.HeadRefID != p.HeadRefID || fresh.BranchOID != p.HeadOID || fresh.Repository != p.Repository) {
+			return result(it, ActMerged, "branch changed; not deleted")
+		}
+		it.PR = fresh
+	}
+	return merged(c, it, o)
+}
 
+func observedMerge(c Doer, it Item, o Options) Result {
+	if oid := o.enabled[it.PR.ID]; oid != "" && oid == it.PR.HeadOID && it.PR.Repository == it.Repo.FullName() {
+		return merged(c, it, o)
+	}
+	return result(it, ActMerged, "merged on GitHub")
+}
+
+func queueReason(reason string) string {
+	if reason == "" || reason == "blocked; will try" || reason == "queued on GitHub" {
+		return "waiting for GitHub requirements or merge queue"
+	}
+	return "waiting on GitHub: " + reason
+}
+
+func merged(c Doer, it Item, o Options) Result {
 	reason := ""
 	if o.DeleteBranch {
 		switch {
@@ -215,6 +287,8 @@ func executeOne(c Doer, it Item, stale bool, o Options) Result {
 			reason = "branch is in a fork; not deleted"
 		case it.PR.HeadRefID == "":
 			reason = "branch already gone"
+		case it.PR.BranchOID != it.PR.HeadOID:
+			reason = "branch changed; not deleted"
 		default:
 			if derr := DeleteRef(c, it.PR.HeadRefID); derr != nil && !alreadyGone(derr) {
 				reason = "branch not deleted: " + cleanErr(derr)
@@ -279,7 +353,7 @@ func Count(rs []Result) Totals {
 // Drafts are not counted: they are never meant to be merged.
 func Unmerged(rs []Result) bool {
 	for _, r := range rs {
-		if r.Action == ActFailed || (r.Action == ActSkipped && r.Reason != "draft") {
+		if r.Action == ActAutoMerge || r.Action == ActFailed || (r.Action == ActSkipped && r.Reason != "draft") {
 			return true
 		}
 	}
@@ -296,7 +370,7 @@ func (t Totals) String() string {
 	add(t.WouldMerge, "to merge")
 	add(t.WouldSkip, "to skip")
 	add(t.Merged, "merged")
-	add(t.AutoMerge, "set to auto-merge")
+	add(t.AutoMerge, "pending on GitHub")
 	add(t.Skipped, "skipped")
 	add(t.Failed, "failed")
 	if len(parts) == 0 {

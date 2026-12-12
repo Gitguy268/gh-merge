@@ -1,6 +1,6 @@
 # gh merge
 
-> gh merge is a GitHub CLI extension that merges every open pull request GitHub can merge, in the current repo, one repo (-R), every repo you own (--all) or every repo of a user or org (--owner). It skips drafts and conflicts and ignores CI status. It is safe for AI coding agents: it never prompts without a terminal, needs --yes to merge non-interactively, has --dry-run and --json, and documented exit codes. MIT licensed, written in Go.
+> gh merge is a GitHub CLI extension that merges every open pull request GitHub can merge, in the current repo, one repo (-R), every repo you own (--all) or every repo of a user or org (--owner). It skips drafts and ignores optional failing checks. GitHub enforces branch protection. It is safe for AI coding agents: it never prompts without a terminal, needs --yes to merge non-interactively, has --dry-run and --json, and documented exit codes. MIT licensed, written in Go.
 
 ## Install
 
@@ -12,7 +12,9 @@
 
 - Preview: `gh merge --dry-run --json` (add `--all`, `--owner NAME` or `-R owner/name`)
 - Merge after the user agrees: same command with `--yes`
-- Exit codes: 0 done, 1 error, 2 not confirmed, 3 some PRs skipped or failed
+- With `--auto`, preview once with `--dry-run` and get agreement for newly opened matching PRs. Refresh after productive rounds and retry every 30 seconds until clear, only drafts remain or ten minutes pass without a merge. An explicit limit covers the entire run per repository.
+- JSON gives one final result per PR. GitHub auto-merges remain pending until observed merged and may complete after exit.
+- Exit codes: 0 done, 1 error, 2 not confirmed, 3 some PRs pending, skipped or failed
 - Agent skill: `gh merge install-skill` (Claude Code, Codex, opencode, ~/.agents)
 
 ## Docs

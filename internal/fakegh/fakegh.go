@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/cli/go-gh/v2/pkg/api"
 )
 
 // PR is a fake pull request.
@@ -30,7 +33,9 @@ type PR struct {
 	// DirtyAfter makes this PR conflict once the PR with this number in the same repo is merged.
 	DirtyAfter int
 
-	state     string
+	State     string
+	HeadOID   string
+	Queued    bool
 	headRefID string
 }
 
@@ -53,6 +58,7 @@ type Server struct {
 	Deleted  []string
 	Comments []string
 	AutoErr  string
+	Before   func(query string, vars map[string]any) error
 }
 
 func id(p *PR) string { return fmt.Sprintf("PR_%s_%d", p.Repo, p.Number) }
@@ -69,7 +75,7 @@ func (s *Server) find(prID string) *PR {
 func (s *Server) open(repo string) []*PR {
 	var out []*PR
 	for _, p := range s.PRs {
-		if p.Repo == repo && p.state == "" {
+		if p.Repo == repo && p.State == "" {
 			out = append(out, p)
 		}
 	}
@@ -106,8 +112,8 @@ func (s *Server) prJSON(p *PR) map[string]any {
 		mergeable, ms = "UNKNOWN", "UNKNOWN"
 	}
 	state := "OPEN"
-	if p.state != "" {
-		state = p.state
+	if p.State != "" {
+		state = p.State
 	}
 	labels := []map[string]any{}
 	for _, l := range p.Labels {
@@ -117,11 +123,19 @@ func (s *Server) prJSON(p *PR) map[string]any {
 	if base == "" {
 		base = "main"
 	}
+	if p.HeadOID == "" {
+		p.HeadOID = fmt.Sprintf("%040x", p.Number)
+	}
+	var request any
+	if p.Queued {
+		request = map[string]any{"enabledAt": "now"}
+	}
 	var head any
 	if p.headRefID != "gone" {
-		head = map[string]any{"id": "REF_" + id(p)}
+		head = map[string]any{"id": "REF_" + id(p), "target": map[string]any{"oid": p.HeadOID}}
 	}
 	return map[string]any{
+		"repository": map[string]any{"nameWithOwner": p.Repo}, "autoMergeRequest": request, "headRefOid": p.HeadOID,
 		"id": id(p), "number": p.Number, "title": p.Title,
 		"url":     fmt.Sprintf("https://github.com/%s/pull/%d", p.Repo, p.Number),
 		"isDraft": p.Draft, "mergeable": mergeable, "mergeStateStatus": ms, "state": state,
@@ -136,6 +150,17 @@ func (s *Server) Do(query string, vars map[string]interface{}, response interfac
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	str := func(k string) string { v, _ := vars[k].(string); return v }
+	if s.Before != nil {
+		if err := s.Before(query, vars); err != nil {
+			return err
+		}
+	}
+	if strings.Contains(query, "mergePullRequest(") || strings.Contains(query, "enablePullRequestAutoMerge(") {
+		if p := s.find(str("id")); p == nil || p.State != "" || p.Queued || p.HeadOID == "" || p.HeadOID != str("oid") || !strings.Contains(query, "expectedHeadOid:$oid") {
+			return errors.New("invalid or stale merge attempt")
+		}
+	}
+	start, _ := strconv.Atoi(str("after"))
 	var data any
 	switch {
 	case strings.Contains(query, "viewer{login}"):
@@ -150,8 +175,9 @@ func (s *Server) Do(query string, vars map[string]interface{}, response interfac
 		if len(nodes) == 0 {
 			data = map[string]any{"repositoryOwner": nil}
 		} else {
+			end := min(start+100, len(nodes))
 			data = map[string]any{"repositoryOwner": map[string]any{"repositories": map[string]any{
-				"nodes": nodes, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}}}}
+				"nodes": nodes[start:end], "pageInfo": map[string]any{"hasNextPage": end < len(nodes), "endCursor": strconv.Itoa(end)}}}}
 		}
 	case strings.Contains(query, "repository(owner"):
 		full := str("owner") + "/" + str("name")
@@ -167,11 +193,13 @@ func (s *Server) Do(query string, vars map[string]interface{}, response interfac
 		}
 		if strings.Contains(query, "pullRequests(states:OPEN,first") {
 			nodes := []any{}
-			for _, p := range s.open(full) {
+			prs := s.open(full)
+			end := min(start+vars["first"].(int), len(prs))
+			for _, p := range prs[start:end] {
 				nodes = append(nodes, s.prJSON(p))
 			}
 			data = map[string]any{"repository": map[string]any{"pullRequests": map[string]any{
-				"nodes": nodes, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}}}}
+				"nodes": nodes, "pageInfo": map[string]any{"hasNextPage": end < len(prs), "endCursor": strconv.Itoa(end)}}}}
 		} else {
 			data = map[string]any{"repository": s.repoJSON(repo)}
 		}
@@ -188,12 +216,12 @@ func (s *Server) Do(query string, vars map[string]interface{}, response interfac
 			return errors.New("GraphQL: Could not resolve to a node (mergePullRequest)")
 		}
 		if p.MergeError != "" {
-			return fmt.Errorf("GraphQL: %s (mergePullRequest)", p.MergeError)
+			return &api.GraphQLError{Errors: []api.GraphQLErrorItem{{Message: p.MergeError, Path: []any{"mergePullRequest"}}}}
 		}
 		if p.Mergeable == "CONFLICTING" || p.Draft {
 			return errors.New("GraphQL: Pull Request is not mergeable (mergePullRequest)")
 		}
-		p.state = "MERGED"
+		p.State = "MERGED"
 		s.Merged = append(s.Merged, fmt.Sprintf("%s#%d %s", p.Repo, p.Number, str("method")))
 		for _, o := range s.PRs {
 			if o.Repo == p.Repo && o.DirtyAfter == p.Number {
@@ -204,9 +232,10 @@ func (s *Server) Do(query string, vars map[string]interface{}, response interfac
 		data = map[string]any{"mergePullRequest": map[string]any{"pullRequest": map[string]any{"merged": true}}}
 	case strings.Contains(query, "enablePullRequestAutoMerge"):
 		if s.AutoErr != "" {
-			return fmt.Errorf("GraphQL: %s (enablePullRequestAutoMerge)", s.AutoErr)
+			return &api.GraphQLError{Errors: []api.GraphQLErrorItem{{Message: s.AutoErr, Path: []any{"enablePullRequestAutoMerge"}}}}
 		}
 		p := s.find(str("id"))
+		p.Queued = true
 		s.Auto = append(s.Auto, fmt.Sprintf("%s#%d", p.Repo, p.Number))
 		data = map[string]any{}
 	case strings.Contains(query, "deleteRef"):
