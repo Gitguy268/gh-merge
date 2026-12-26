@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cli/go-gh/v2/pkg/api"
@@ -12,50 +14,106 @@ import (
 
 const idleLimit = 10 * time.Minute
 
-// Stop on transport, discovery and rate-limit errors. A refused mutation
-// belongs to its PR and can be retried after GitHub's state changes.
-type autoClient struct {
+// runClient is shared by every worker of a run and stops them all: once it has
+// an error, it sends nothing more. It stops on rate limits, transport and
+// discovery errors. A refused mutation belongs to its PR and can be retried
+// after GitHub's state changes.
+type runClient struct {
 	Doer
-	ctx context.Context
-	err error
+	ctx            context.Context
+	onlyRateLimits bool // a single pass goes on after other errors
+	mu             sync.Mutex
+	err            error
 }
 
-func (c *autoClient) Do(q string, vars map[string]any, out any) error {
-	if c.err != nil {
-		return c.err
+// stopped returns the error that ended the run, or nil.
+func (c *runClient) stopped() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil {
+		c.err = c.ctx.Err()
 	}
-	if err := c.ctx.Err(); err != nil {
+	return c.err
+}
+
+func (c *runClient) stop(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil {
 		c.err = err
+	}
+}
+
+func (c *runClient) Do(q string, vars map[string]any, out any) error {
+	if err := c.stopped(); err != nil {
 		return err
+	}
+	mutation := strings.HasPrefix(q, "mutation")
+	ctx := c.ctx
+	if mutation {
+		// Ctrl+C must not hide the outcome of a change that is already sent.
+		ctx = context.WithoutCancel(ctx)
 	}
 	var err error
 	if client, ok := c.Doer.(*api.GraphQLClient); ok {
-		err = client.DoWithContext(c.ctx, q, vars, out)
+		err = client.DoWithContext(ctx, q, vars, out)
 	} else {
 		err = c.Doer.Do(q, vars, out)
 	}
-	if err == nil {
-		return nil
-	}
-	var gql *api.GraphQLError
-	if strings.HasPrefix(q, "mutation") && errors.As(err, &gql) {
-		for _, e := range gql.Errors {
-			if e.Type == "RATE_LIMITED" || strings.Contains(strings.ToLower(e.Message), "rate limit") || e.Type == "INTERNAL" {
-				c.err = err
-			}
-		}
-	} else {
-		c.err = err
+	if err != nil && (isRateLimit(err) || (!c.onlyRateLimits && !(mutation && refused(err)))) {
+		c.stop(err)
 	}
 	return err
 }
 
+// refused reports whether GitHub answered and turned this one change down.
+func refused(err error) bool {
+	var gql *api.GraphQLError
+	if !errors.As(err, &gql) {
+		return false
+	}
+	for _, e := range gql.Errors {
+		if e.Type == "INTERNAL" {
+			return false
+		}
+	}
+	return true
+}
+
+// isRateLimit recognises GitHub's primary and secondary rate limits. They come
+// as HTTP 403 or 429, or as HTTP 200 with a GraphQL error.
+func isRateLimit(err error) bool {
+	var httpErr *api.HTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusTooManyRequests {
+		return true
+	}
+	var gql *api.GraphQLError
+	if errors.As(err, &gql) {
+		for _, e := range gql.Errors {
+			if e.Type == "RATE_LIMITED" {
+				return true
+			}
+		}
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "rate limit") || strings.Contains(s, "submitted too quickly")
+}
+
 // RunAuto keeps results in discovery order, replacing each PR's outcome
 // in place. A disappearing PR may have merged, closed or lost a label.
+// Like Execute, each round handles repositories in parallel.
 func RunAuto(ctx context.Context, client Doer, items []Item, o Options, reload func(Doer) ([]Repo, error), report *Report) error {
-	c := &autoClient{Doer: client, ctx: ctx}
-	o.rebases = make(map[string]string)
-	o.enabled = make(map[string]string)
+	c := &runClient{Doer: client, ctx: ctx}
+	defer func() {
+		if err := c.stopped(); err != nil && isRateLimit(err) {
+			for i := range report.Results {
+				if report.Results[i].Reason == notAttempted {
+					report.Results[i].Reason += ": rate limited"
+				}
+			}
+		}
+	}()
+	o.rebases, o.enabled = &notes{}, &notes{}
 	index := map[string]int{}
 	counts := map[string]int{}
 	for _, name := range report.Repos {
@@ -90,56 +148,67 @@ func RunAuto(ctx context.Context, client Doer, items []Item, o Options, reload f
 				counts[name]++
 				index[id] = len(tracked)
 				tracked = append(tracked, it)
-				report.Results = append(report.Results, result(it, ActSkipped, "not attempted"))
+				report.Results = append(report.Results, result(it, ActSkipped, notAttempted))
 			}
 			listed[id] = true
 		}
 		remaining := 0
-		for i, it := range tracked {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if expired() {
-				return nil
-			}
-			prev := report.Results[i]
-			if prev.Action == ActMerged {
-				continue
-			}
-			var res Result
-			if listed[it.PR.ID] {
-				res = executeOne(c, it, false, o)
-			} else {
-				if prev.Action == ActSkipped && (prev.Reason == "already closed" || prev.Reason == "no longer matches") {
+		timedOut := false
+		var mu sync.Mutex // guards deadline and the variables of this round
+		eachRepo(tracked, func(indexes []int) {
+			for _, i := range indexes {
+				it, prev := tracked[i], report.Results[i]
+				mu.Lock()
+				timedOut = timedOut || !time.Now().Before(deadline)
+				halt := timedOut
+				mu.Unlock()
+				if halt || c.stopped() != nil {
+					return
+				}
+				if prev.Action == ActMerged {
 					continue
 				}
-				p, err := GetPR(c, it.PR.ID)
-				if err != nil {
-					return err
+				var res Result
+				if listed[it.PR.ID] {
+					res = executeOne(c, it, false, o)
+				} else {
+					if prev.Action == ActSkipped && (prev.Reason == "already closed" || prev.Reason == "no longer matches") {
+						continue
+					}
+					p, err := GetPR(c, it.PR.ID)
+					if err != nil {
+						c.stop(err)
+						return
+					}
+					it.PR = p
+					switch p.State {
+					case "MERGED":
+						res = observedMerge(c, it, o)
+					case "CLOSED":
+						res = result(it, ActSkipped, "already closed")
+					default:
+						res = result(it, ActSkipped, "no longer matches")
+					}
 				}
-				it.PR = p
-				switch p.State {
-				case "MERGED":
-					res = observedMerge(c, it, o)
-				case "CLOSED":
-					res = result(it, ActSkipped, "already closed")
-				default:
-					res = result(it, ActSkipped, "no longer matches")
+				report.Results[i] = res
+				mu.Lock()
+				if res.Action == ActMerged {
+					productive = true
+					deadline = time.Now().Add(idleLimit)
+				} else if res.Action != ActSkipped || (res.Reason != "draft" && res.Reason != "already closed" && res.Reason != "no longer matches") {
+					remaining++
 				}
+				if o.Progress != nil && prev != res {
+					o.Progress(res)
+				}
+				mu.Unlock()
 			}
-			if res.Action == ActMerged {
-				productive = true
-				deadline = time.Now().Add(idleLimit)
-			} else if res.Action != ActSkipped || (res.Reason != "draft" && res.Reason != "already closed" && res.Reason != "no longer matches") {
-				remaining++
-			}
-			report.Results[i] = res
-			if o.Progress != nil && prev != res {
-				o.Progress(res)
-			}
-			if c.err != nil {
-				return c.err
-			}
+		})
+		if err := c.stopped(); err != nil {
+			return err
+		}
+		if timedOut && expired() {
+			return nil
 		}
 		if !productive && remaining == 0 {
 			return nil

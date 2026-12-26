@@ -13,11 +13,11 @@
 [![Go](https://img.shields.io/github/go-mod/go-version/Gitguy268/gh-merge)](go.mod)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-<img src="docs/demo.gif" width="860" alt="A terminal: gh merge --dry-run lists the open pull requests of a repository with would-merge or would-skip next to each, then gh merge asks for confirmation and merges them one by one.">
+<img src="docs/demo.gif" width="860" alt="A terminal: gh merge --dry-run lists the open pull requests of a repository with would-merge or would-skip next to each, then gh merge asks for confirmation and merges them.">
 
 </div>
 
-`gh merge` is an extension for the [GitHub CLI](https://github.com/cli/cli). It lists the open pull requests in a repository, or in every repository you own, shows you what it will do, and merges them one at a time. It skips drafts. Conflicts are skipped on a single pass and retried with `--auto`. Optional failing checks do not block merges. GitHub still enforces required checks and reviews.
+`gh merge` is an extension for the [GitHub CLI](https://github.com/cli/cli). It lists the open pull requests in a repository, or in every repository you own, shows you what it will do, and merges them. With `--all` or `--owner` it works on up to 8 repositories at once. It skips drafts. Conflicts are skipped on a single pass and retried with `--auto`. Optional failing checks do not block merges. GitHub still enforces required checks and reviews.
 
 You can run it yourself, or an AI coding agent such as Claude Code, Codex or opencode can run it for you. It never asks a question when there's no terminal, it has JSON output, and it ships a skill file that tells agents how to use it safely.
 
@@ -129,9 +129,11 @@ Merging many pull requests at once can't be undone, so Claude Code's permission 
 | Anything else | merges |
 
 <details>
-<summary>Why one at a time, and why it re-checks</summary>
+<summary>What runs in parallel, and why it re-checks</summary>
 
-Merging one pull request often puts the next one into conflict. Dependabot updates that touch the same lockfile are the usual case. So after each merge in a repository, gh merge reads the next pull request's state again before merging it, and skips it if it now conflicts. With `--auto`, the command checks eligibility again before each attempt and retries after a rebase. GitHub checks the expected head SHA for both immediate merges and auto-merge requests.
+Up to 8 repositories are handled at the same time, so progress lines appear in the order the merges finish. The JSON keeps the order of the preview.
+
+Inside one repository, pull requests merge one at a time. Merging one often puts the next one into conflict. Dependabot updates that touch the same lockfile are the usual case. So after each merge in a repository, gh merge reads the next pull request's state again before merging it, and skips it if it now conflicts. With `--auto`, the command checks eligibility again before each attempt and retries after a rebase. GitHub checks the expected head SHA for both immediate merges and auto-merge requests.
 
 </details>
 
@@ -166,7 +168,11 @@ Each PR appears once with its final outcome. `merged` counts completed merges. `
 <details>
 <summary>How it talks to GitHub</summary>
 
-gh merge uses the GitHub GraphQL API through [go-gh](https://github.com/cli/go-gh), the library gh itself uses for extensions. Auth, the GitHub host (`GH_HOST`, GitHub Enterprise) and `GH_TOKEN` work the same as in gh. It lists PRs in pages of up to 100, skips empty repositories and checks state again before merging. It doesn't clone anything or touch your local git checkout.
+gh merge uses the GitHub GraphQL API through [go-gh](https://github.com/cli/go-gh), the library gh itself uses for extensions. Auth, the GitHub host (`GH_HOST`, GitHub Enterprise) and `GH_TOKEN` work the same as in gh. It lists PRs in pages of up to 100, skips empty repositories and checks state again before merging. At most 8 requests run at once, and there is no pause between merges.
+
+GitHub asks clients to leave a second between changes, so a very large run can hit its [secondary rate limit](https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api). gh merge then stops sending requests and reports the remaining PRs as `not attempted: rate limited`. Wait a few minutes and run the same command again.
+
+It doesn't clone anything or touch your local git checkout.
 
 </details>
 

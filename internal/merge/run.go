@@ -1,8 +1,10 @@
 package merge
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,10 +19,73 @@ type Options struct {
 	Polls            int // times to re-check UNKNOWN mergeability
 	PollDelay        time.Duration
 	Sleep            func(time.Duration) // nil means time.Sleep
-	Progress         func(Result)        // called after each PR while merging
+	Progress         func(Result)        // called after each PR while merging, never twice at once
 	Status           func(string)
-	rebases          map[string]string
-	enabled          map[string]string
+	rebases          *notes
+	enabled          *notes
+}
+
+// notes remembers one string per PR. Repositories are handled in parallel, so
+// it locks. A nil *notes remembers nothing.
+type notes struct {
+	mu sync.Mutex
+	m  map[string]string
+}
+
+func (n *notes) get(id string) string {
+	if n == nil {
+		return ""
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.m[id]
+}
+
+func (n *notes) set(id, s string) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.m == nil {
+		n.m = map[string]string{}
+	}
+	n.m[id] = s
+}
+
+// maxParallel keeps gh-merge well under GitHub's limit of 100 requests at once.
+const maxParallel = 8
+
+// parallel calls f(0) to f(n-1), at most maxParallel at a time, and waits.
+func parallel(n int, f func(i int)) {
+	slots := make(chan struct{}, maxParallel)
+	var wg sync.WaitGroup
+	for i := range n {
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			f(i)
+		})
+	}
+	wg.Wait()
+}
+
+// eachRepo calls f once per repository with the indexes of its items, in order.
+// Repositories run in parallel.
+func eachRepo(items []Item, f func(indexes []int)) {
+	var groups [][]int
+	group := map[string]int{}
+	for i, it := range items {
+		name := it.Repo.FullName()
+		g, ok := group[name]
+		if !ok {
+			g = len(groups)
+			group[name] = g
+			groups = append(groups, nil)
+		}
+		groups[g] = append(groups[g], i)
+	}
+	parallel(len(groups), func(g int) { f(groups[g]) })
 }
 
 func (o Options) sleep(d time.Duration) {
@@ -78,26 +143,32 @@ type RepoError struct {
 // Plan lists the open pull requests in repos and decides what to do with each.
 // Repositories with no open pull requests cost no extra request.
 func Plan(c Doer, repos []Repo, o Options) ([]Item, []RepoError) {
+	var filter Filter
+	if o.Auto {
+		filter = o.Filter
+	}
+	lists := make([][]PR, len(repos))
+	listErrs := make([]error, len(repos))
+	var open []int
+	for i, r := range repos {
+		if r.OpenPRs > 0 {
+			open = append(open, i)
+		}
+	}
+	parallel(len(open), func(n int) {
+		i := open[n]
+		lists[i], listErrs[i] = OpenPRs(c, repos[i], o.Limit, filter)
+	})
+
 	var items []Item
 	var errs []RepoError
-	for _, r := range repos {
-		if r.OpenPRs == 0 {
+	for i, r := range repos {
+		if err := listErrs[i]; err != nil {
+			errs = append(errs, RepoError{Repo: r.FullName(), Error: err.Error()})
 			continue
 		}
 		method, methodErr := PickMethod(r, o.Method)
-		var filter Filter
-		if o.Auto {
-			filter = o.Filter
-		}
-		prs, err := OpenPRs(c, r, o.Limit, filter)
-		if err != nil {
-			errs = append(errs, RepoError{Repo: r.FullName(), Error: err.Error()})
-			if o.Auto {
-				break
-			}
-			continue
-		}
-		for _, p := range prs {
+		for _, p := range lists[i] {
 			if !o.Auto && !o.Filter.Match(p) {
 				continue
 			}
@@ -127,27 +198,25 @@ func Plan(c Doer, repos []Repo, o Options) ([]Item, []RepoError) {
 // usually settles it. Ones that stay unknown are attempted anyway.
 func resolvePending(c Doer, items []Item, o Options) {
 	for try := 0; try < o.Polls; try++ {
-		waiting := false
+		var waiting []int
 		for i := range items {
 			if items[i].Decision == Pending {
-				waiting = true
+				waiting = append(waiting, i)
 			}
 		}
-		if !waiting {
+		if len(waiting) == 0 {
 			return
 		}
 		o.sleep(o.PollDelay)
-		for i := range items {
-			if items[i].Decision != Pending {
-				continue
-			}
-			p, err := GetPR(c, items[i].PR.ID)
+		parallel(len(waiting), func(n int) {
+			it := &items[waiting[n]]
+			p, err := GetPR(c, it.PR.ID)
 			if err != nil {
-				continue
+				return
 			}
-			items[i].PR = p
-			items[i].Decision, items[i].Reason = Classify(p)
-		}
+			it.PR = p
+			it.Decision, it.Reason = Classify(p)
+		})
 	}
 	for i := range items {
 		if items[i].Decision == Pending {
@@ -169,28 +238,39 @@ func Preview(items []Item) []Result {
 	return out
 }
 
-// Execute merges the plan one pull request at a time. After a merge in a
-// repository, the next pull request there is re-read, because merging one
-// often puts another into conflict (Dependabot lockfile updates, for example).
-func Execute(c Doer, items []Item, o Options) []Result {
-	out := make([]Result, 0, len(items))
-	mergedIn := map[string]bool{}
-	for _, it := range items {
-		res := executeOne(c, it, mergedIn[it.Repo.FullName()], o)
-		if res.Action == ActMerged {
-			mergedIn[it.Repo.FullName()] = true
+const notAttempted = "not attempted"
+
+// Execute merges the plan: repositories in parallel, the pull requests of one
+// repository one at a time. After a merge in a repository, the next pull
+// request there is re-read, because merging one often puts another into
+// conflict (Dependabot lockfile updates, for example). Results keep the order
+// of the plan. A rate limit stops the run.
+func Execute(client Doer, items []Item, o Options) []Result {
+	c := &runClient{Doer: client, ctx: context.Background(), onlyRateLimits: true}
+	out := make([]Result, len(items))
+	var mu sync.Mutex
+	eachRepo(items, func(indexes []int) {
+		stale := false
+		for _, i := range indexes {
+			if items[i].Decision != Skip && c.stopped() != nil {
+				out[i] = result(items[i], ActSkipped, notAttempted+": rate limited")
+			} else {
+				out[i] = executeOne(c, items[i], stale, o)
+			}
+			stale = stale || out[i].Action == ActMerged
+			if o.Progress != nil {
+				mu.Lock()
+				o.Progress(out[i])
+				mu.Unlock()
+			}
 		}
-		out = append(out, res)
-		if o.Progress != nil {
-			o.Progress(res)
-		}
-	}
+	})
 	return out
 }
 
 func executeOne(c Doer, it Item, stale bool, o Options) Result {
 	// The refreshed list is sufficient for PRs that need no mutation.
-	rebase := it.Reason == "merge conflict" && o.RebaseDependabot && IsDependabot(it.PR) && o.rebases[it.PR.ID] == ""
+	rebase := it.Reason == "merge conflict" && o.RebaseDependabot && IsDependabot(it.PR) && o.rebases.get(it.PR.ID) == ""
 	if (o.Auto && (it.Decision == Attempt || rebase)) || (stale && it.Decision != Skip) {
 		p, err := GetPR(c, it.PR.ID)
 		if err != nil {
@@ -216,15 +296,13 @@ func executeOne(c Doer, it Item, stale bool, o Options) Result {
 	p := it.PR
 	reason := it.Reason
 	if reason == "merge conflict" && o.RebaseDependabot && IsDependabot(p) {
-		note := o.rebases[p.ID]
+		note := o.rebases.get(p.ID)
 		if note == "" {
 			note = "; asked Dependabot to rebase"
 			if err := Comment(c, p.ID, "@dependabot rebase"); err != nil {
 				note = "; rebase comment failed: " + cleanErr(err)
 			}
-			if o.rebases != nil {
-				o.rebases[p.ID] = note
-			}
+			o.rebases.set(p.ID, note)
 		}
 		reason += note
 	}
@@ -238,15 +316,13 @@ func executeOne(c Doer, it Item, stale bool, o Options) Result {
 		return result(it, ActFailed, "missing head SHA or open state")
 	}
 	if o.Auto && (p.MergeState == "BLOCKED" || p.MergeState == "BEHIND") {
-		if o.enabled[p.ID] == p.HeadOID {
+		if o.enabled.get(p.ID) == p.HeadOID {
 			return result(it, ActSkipped, "GitHub auto-merge was disabled")
 		}
 		if err := EnableAutoMerge(c, p.ID, it.Method, p.HeadOID); err != nil {
 			return result(it, ActFailed, "auto-merge: "+cleanErr(err))
 		}
-		if o.enabled != nil {
-			o.enabled[p.ID] = p.HeadOID
-		}
+		o.enabled.set(p.ID, p.HeadOID)
 		return result(it, ActAutoMerge, queueReason(it.Reason))
 	}
 	if err := MergePR(c, p.ID, it.Method, p.HeadOID); err != nil {
@@ -266,7 +342,7 @@ func executeOne(c Doer, it Item, stale bool, o Options) Result {
 }
 
 func observedMerge(c Doer, it Item, o Options) Result {
-	if oid := o.enabled[it.PR.ID]; oid != "" && oid == it.PR.HeadOID && it.PR.Repository == it.Repo.FullName() {
+	if oid := o.enabled.get(it.PR.ID); oid != "" && oid == it.PR.HeadOID && it.PR.Repository == it.Repo.FullName() {
 		return merged(c, it, o)
 	}
 	return result(it, ActMerged, "merged on GitHub")

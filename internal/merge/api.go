@@ -4,6 +4,7 @@ package merge
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -97,40 +98,63 @@ func Viewer(c Doer) (string, error) {
 	return resp.Viewer.Login, nil
 }
 
-// OwnerRepos lists every repository owned by a user or organization.
+// OwnerRepos lists every repository owned by a user or organization, by name.
+// Counting pull requests makes a page slow and pages can't be skipped, so it
+// reads from both ends of the list at once until they meet.
 func OwnerRepos(c Doer, owner string) ([]Repo, error) {
-	q := `query($owner:String!,$after:String){repositoryOwner(login:$owner){
-  repositories(first:100,after:$after,ownerAffiliations:OWNER,orderBy:{field:NAME,direction:ASC}){
-    nodes{` + repoFields + `} pageInfo{hasNextPage endCursor}}}}`
-	var out []Repo
-	var after interface{}
-	for {
-		var resp struct {
-			RepositoryOwner *struct {
-				Repositories struct {
-					Nodes    []repoNode
-					PageInfo struct {
-						HasNextPage bool
-						EndCursor   string
-					}
-				}
-			}
+	type page struct {
+		TotalCount int
+		Nodes      []repoNode
+		PageInfo   struct {
+			HasNextPage bool
+			EndCursor   string
 		}
-		if err := c.Do(q, map[string]interface{}{"owner": owner, "after": after}, &resp); err != nil {
-			return nil, err
-		}
-		if resp.RepositoryOwner == nil {
-			return nil, fmt.Errorf("user or organization %q not found", owner)
-		}
-		for _, n := range resp.RepositoryOwner.Repositories.Nodes {
-			out = append(out, n.repo())
-		}
-		pi := resp.RepositoryOwner.Repositories.PageInfo
-		if !pi.HasNextPage {
-			return out, nil
-		}
-		after = pi.EndCursor
 	}
+	directions := [2]string{"ASC", "DESC"}
+	var ends [2][]Repo
+	var after [2]interface{}
+	for {
+		var pages [2]page
+		var errs [2]error
+		parallel(2, func(i int) {
+			q := `query($owner:String!,$after:String){repositoryOwner(login:$owner){
+  repositories(first:100,after:$after,ownerAffiliations:OWNER,orderBy:{field:NAME,direction:` + directions[i] + `}){
+    totalCount nodes{` + repoFields + `} pageInfo{hasNextPage endCursor}}}}`
+			var resp struct{ RepositoryOwner *struct{ Repositories page } }
+			errs[i] = c.Do(q, map[string]interface{}{"owner": owner, "after": after[i]}, &resp)
+			if errs[i] == nil && resp.RepositoryOwner == nil {
+				errs[i] = fmt.Errorf("user or organization %q not found", owner)
+			}
+			if errs[i] == nil {
+				pages[i] = resp.RepositoryOwner.Repositories
+			}
+		})
+		done := false
+		for i, p := range pages {
+			if errs[i] != nil {
+				return nil, errs[i]
+			}
+			for _, n := range p.Nodes {
+				ends[i] = append(ends[i], n.repo())
+			}
+			after[i] = p.PageInfo.EndCursor
+			done = done || !p.PageInfo.HasNextPage
+		}
+		if done || len(ends[0])+len(ends[1]) >= pages[0].TotalCount {
+			break
+		}
+	}
+	out := ends[0]
+	seen := map[string]bool{}
+	for _, r := range out {
+		seen[r.Name] = true
+	}
+	for _, r := range slices.Backward(ends[1]) {
+		if !seen[r.Name] {
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
 const prFields = `id number title url isDraft mergeable mergeStateStatus state

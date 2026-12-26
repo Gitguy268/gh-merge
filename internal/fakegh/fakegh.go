@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -175,9 +176,12 @@ func (s *Server) Do(query string, vars map[string]interface{}, response interfac
 		if len(nodes) == 0 {
 			data = map[string]any{"repositoryOwner": nil}
 		} else {
+			if strings.Contains(query, "direction:DESC") {
+				slices.Reverse(nodes)
+			}
 			end := min(start+100, len(nodes))
 			data = map[string]any{"repositoryOwner": map[string]any{"repositories": map[string]any{
-				"nodes": nodes[start:end], "pageInfo": map[string]any{"hasNextPage": end < len(nodes), "endCursor": strconv.Itoa(end)}}}}
+				"totalCount": len(nodes), "nodes": nodes[start:end], "pageInfo": map[string]any{"hasNextPage": end < len(nodes), "endCursor": strconv.Itoa(end)}}}}
 		}
 	case strings.Contains(query, "repository(owner"):
 		full := str("owner") + "/" + str("name")

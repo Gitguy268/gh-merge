@@ -4,6 +4,14 @@ All notable changes to gh-merge are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-26
+
+- `--all` and `--owner` now handle up to 8 repositories at once, both when listing and when merging. Pull requests inside one repository still merge one at a time, with the same re-check after each merge.
+- The list of repositories is read from both ends at once.
+- Progress lines appear in the order merges finish. The preview and the JSON keep their order.
+- A GitHub rate limit, including the secondary one, now stops a single pass too. PRs that were not started are reported as `skipped` with `not attempted: rate limited`.
+- Ctrl+C with `--auto` waits for merges that were already sent, so the report shows their real outcome.
+
 ## [0.2.0] - 2026-12-12
 
 - `gh merge --all --auto --yes` now retries the backlog and includes newly opened matching PRs. Refreshes immediately after progress and every 30 seconds when blocked. Stops when clear, only drafts remain or ten minutes pass without a merge.
@@ -22,5 +30,6 @@ First release.
 - Safe for AI coding agents and scripts: never prompts without a terminal, `--dry-run`, `--yes`, `--json`, documented exit codes.
 - `gh merge install-skill` installs a SKILL.md for Claude Code, Codex, opencode and `~/.agents`, and `AGENTS.md` covers tools that read that file.
 
+[0.3.0]: https://github.com/Gitguy268/gh-merge/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Gitguy268/gh-merge/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Gitguy268/gh-merge/releases/tag/v0.1.0
