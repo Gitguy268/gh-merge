@@ -25,6 +25,8 @@ For continuous mode, preview with `gh merge --all --auto --dry-run --json` or us
 
 With `--auto`, the default is all matching PRs. An explicit `--limit` caps distinct matches per repo across the run. It refreshes after productive rounds and retries every 30 seconds when blocked. It stops when clear, only drafts remain or ten minutes pass without a merge. Only use `--rebase-dependabot` when requested. It posts one comment per conflicted Dependabot PR per run.
 
+Several repos are merged at the same time, so progress lines from different repos can mix. PRs in one repo merge one at a time. A GitHub rate limit stops the run and leaves the rest as `skipped` with `not attempted: rate limited`. Wait before running it again.
+
 Report each PR's final outcome once. `merged` means completed. `auto-merge` means pending on GitHub and can still complete after exit.
 
 When there's no terminal (an agent, CI or a pipe), `gh merge` never prompts. Without `--yes` it only prints the plan and exits with 2.

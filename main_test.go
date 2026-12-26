@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +89,7 @@ func TestAllSkipsArchivedAndForks(t *testing.T) {
 	if code := a.run([]string{"--all", "-y"}); code != exitOK {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
+	slices.Sort(s.Merged) // repos merge in parallel
 	want := "me/app#1 SQUASH,me/lib#7 MERGE"
 	if got := strings.Join(s.Merged, ","); got != want {
 		t.Errorf("merged = %s, want %s", got, want)
@@ -276,6 +278,7 @@ func TestAutoDiscoveryAndFilters(t *testing.T) {
 	}
 	a, out, errs := newApp(t, s, false, "")
 	code := a.run([]string{"--auto", "--all", "--yes", "--json", "--author", "app/dependabot", "--base", "main", "--label", "ready"})
+	slices.Sort(s.Merged)
 	var r merge.Report
 	if err := json.Unmarshal(out.Bytes(), &r); err != nil || code != 0 || len(r.Repos) != 103 || len(r.Results) != 3 || r.Totals.Merged != 3 || strings.Join(s.Merged, ",") != "me/app#1 SQUASH,me/lib#4 MERGE,me/new#4 REBASE" {
 		t.Fatalf("exit %d, merged %v\n%s%s", code, s.Merged, out, errs)

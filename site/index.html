@@ -93,7 +93,7 @@ footer { border-top: 1px solid var(--line); padding: 28px 0 40px; color: var(--m
     </div>
 
     <div class="demo">
-      <img src="docs/demo.gif" width="1280" height="720" alt="A terminal: gh merge --dry-run lists four pull requests, then gh merge --all asks to merge six pull requests in three repos and merges them one by one, skipping a draft and one that now conflicts.">
+      <img src="docs/demo.gif" width="1280" height="720" alt="A terminal: gh merge --dry-run lists four pull requests, then gh merge --all asks to merge six pull requests in three repos and merges them, skipping a draft and one that now conflicts.">
     </div>
 
     <section id="use">
@@ -117,7 +117,7 @@ gh merge --all --auto --yes</pre>
       <h2>What it does</h2>
       <div class="grid">
         <div class="card"><h3>One repo or all of them</h3><p>The repo you're in, <code>-R owner/name</code>, every repo you own with <code>--all</code>, or an org with <code>--owner</code>. Archived repos are skipped.</p></div>
-        <div class="card"><h3>One at a time</h3><p>After each merge it checks the next pull request again, because merging one often puts the next into conflict.</p></div>
+        <div class="card"><h3>Up to 8 repos at once</h3><p>Repositories merge in parallel. Inside one repo it goes one at a time and checks the next pull request again, because merging one often puts the next into conflict.</p></div>
         <div class="card"><h3>Your repo's rules</h3><p>It uses the merge method your repo allows, unless you pick one. For protected PRs, <code>--auto</code> requests GitHub auto-merge and monitors the queue. Pending PRs can merge after exit.</p></div>
       </div>
     </section>

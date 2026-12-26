@@ -13,6 +13,7 @@
 - Preview: `gh merge --dry-run --json` (add `--all`, `--owner NAME` or `-R owner/name`)
 - Merge after the user agrees: same command with `--yes`
 - With `--auto`, preview once with `--dry-run` and get agreement for newly opened matching PRs. Refresh after productive rounds and retry every 30 seconds until clear, only drafts remain or ten minutes pass without a merge. An explicit limit covers the entire run per repository.
+- Up to 8 repositories merge in parallel, PRs inside one repository one at a time. A GitHub rate limit stops the run.
 - JSON gives one final result per PR. GitHub auto-merges remain pending until observed merged and may complete after exit.
 - Exit codes: 0 done, 1 error, 2 not confirmed, 3 some PRs pending, skipped or failed
 - Agent skill: `gh merge install-skill` (Claude Code, Codex, opencode, ~/.agents)
